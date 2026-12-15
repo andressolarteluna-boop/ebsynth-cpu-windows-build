@@ -1,0 +1,86 @@
+name: EbSynth Windows x64 CPU
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ebsynth-cpu.yml']
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    env:
+      UPSTREAM: '2f5c97c0c21a86bb7334dee61453623e6a3d41c3'
+    steps:
+      - name: Fetch only the pinned official source and build script
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git init source
+          Set-Location source
+          git remote add origin https://github.com/jamriska/ebsynth.git
+          git sparse-checkout set --no-cone '/src/*' '/include/*' '/build-win64-cpu_only.bat'
+          git fetch --depth=1 --filter=blob:none origin $env:UPSTREAM
+          git checkout --detach FETCH_HEAD
+          if ((git rev-parse HEAD) -ne $env:UPSTREAM) { throw 'Unexpected upstream commit' }
+      - name: Build with the official CPU script and runner-provided MSVC
+        shell: pwsh
+        working-directory: source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -products '*' -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC x64 not found on the runner' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          if (!(Test-Path $vcvars)) { throw 'vcvarsall.bat not found' }
+          @('@echo off', ('call "{0}" %*' -f $vcvars), 'exit /b %errorlevel%') | Set-Content -Encoding ascii vcvarsall.bat
+          New-Item -ItemType Directory -Force bin,lib | Out-Null
+          cmd /d /c build-win64-cpu_only.bat
+          if (!(Test-Path bin\ebsynth.exe)) { throw 'Build did not produce ebsynth.exe' }
+          $exe = (Resolve-Path bin\ebsynth.exe).Path
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $pe = [BitConverter]::ToInt32($bytes,60)
+          if ([BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x8664) { throw 'Not a Windows x64 PE' }
+          ('@echo off','call vcvarsall.bat amd64 >nul','if errorlevel 1 exit /b 1','dumpbin /dependents bin\ebsynth.exe') | Set-Content -Encoding ascii verify-deps.bat
+          $deps = cmd /d /c verify-deps.bat
+          if ($deps -match '(?i)(nvcuda|cudart|nvrtc|cufft)\w*\.dll') { throw 'Unexpected CUDA runtime import' }
+          $deps
+          New-Item -ItemType Directory -Force ..\artifact | Out-Null
+          Copy-Item bin\ebsynth.exe ..\artifact\
+          (Get-FileHash $exe -Algorithm SHA256).Hash | Set-Content -Encoding ascii ..\artifact\SHA256.txt
+          $env:UPSTREAM | Set-Content -Encoding ascii ..\artifact\UPSTREAM.txt
+          $deps | Set-Content -Encoding ascii ..\artifact\IMPORTS.txt
+      - name: Smoke test the CPU backend
+        shell: powershell
+        working-directory: source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Drawing
+          $img = New-Object System.Drawing.Bitmap 64,64
+          try {
+            for ($y = 0; $y -lt 64; $y++) {
+              for ($x = 0; $x -lt 64; $x++) {
+                $color = [Drawing.Color]::FromArgb(($x*4),($y*4),((($x+$y)*2)%256))
+                $img.SetPixel($x,$y,$color)
+              }
+            }
+            $img.Save((Join-Path (Get-Location) 'sample.png'),[Drawing.Imaging.ImageFormat]::Png)
+          } finally { $img.Dispose() }
+          $env:OMP_NUM_THREADS = '2'
+          .\bin\ebsynth.exe -backend cpu -style sample.png -guide sample.png sample.png -patchsize 5 -pyramidlevels 2 -searchvoteiters 2 -patchmatchiters 2 -output smoke.png
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path smoke.png)) { throw 'EbSynth CPU smoke test failed' }
+          $out = [Drawing.Image]::FromFile((Join-Path (Get-Location) 'smoke.png'))
+          try {
+            if ($out.Width -ne 64 -or $out.Height -ne 64) { throw 'Unexpected smoke output dimensions' }
+          } finally { $out.Dispose() }
+      - name: Upload executable and build provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ebsynth-windows-x64-cpu
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 1
